@@ -371,9 +371,12 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
         try:
             cues, detected = transcribe(url, outdir, args.whisper_model, args.lang)
             source = "speech-to-text (whisper %s, language %s)" % (args.whisper_model, detected)
-            manifest["warnings"].append(
-                "Transcript was machine-generated from the audio (no captions existed). Names and jargon may be "
-                "misheard; flag doubtful terms.")
+            if cues:
+                manifest["warnings"].append(
+                    "Transcript was machine-generated from the audio (no captions existed). Names and jargon may be "
+                    "misheard; flag doubtful terms.")
+            else:
+                manifest["warnings"].append("No speech was detected in the audio (a silent or music-only clip).")
         except Exception as exc:
             manifest["warnings"].append("Speech-to-text failed: %s" % exc)
     if cues:
