@@ -47,7 +47,8 @@ The same engine handles any site the downloader (`yt-dlp`) supports. What to exp
 | YouTube | Full support, including playlists. |
 | Facebook | Works without a login. Tested end to end. |
 | Reddit | Works without a login. A silent clip has no transcript. |
-| Instagram, TikTok, X, Vimeo | Often need a login or block automated requests. Public posts sometimes work, so try the link. |
+| Instagram | A public reel worked with no login in testing. Some posts will still ask for one. |
+| TikTok, X, Vimeo | Often need a login or block automated requests. Public posts sometimes work, so try the link. |
 | Photo, carousel and text posts | No video to watch. Claude reports the caption and metadata only. |
 
 When a site refuses, Claude says which one and that it asked for a login. No login is used by default.

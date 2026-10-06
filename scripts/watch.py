@@ -251,6 +251,10 @@ def transcribe(url, outdir, model_name, lang):
     if not audios:
         raise RuntimeError("audio download produced no file")
     audio = audios[0]
+    if "Audio:" not in media_banner(audio):  # some clips have no sound track at all
+        secs = probe_duration(audio)
+        audio.unlink()
+        return [], None, secs
 
     log("Transcribing with Whisper '%s' (the first run also downloads the model)..." % model_name)
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
@@ -265,7 +269,21 @@ def transcribe(url, outdir, model_name, lang):
             log("  transcribed up to %s" % fmt_time(seg.end))
             next_report += 300
     audio.unlink()
-    return cues, info.language
+    return cues, info.language, getattr(info, "duration", 0) or 0
+
+
+def media_banner(path):
+    """ffmpeg's description of a media file (streams, length), as text."""
+    import imageio_ffmpeg
+
+    return subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(path)], capture_output=True, text=True).stderr
+
+
+def probe_duration(path):
+    """Length in seconds of a media file, read from ffmpeg's banner. 0 if it cannot be read."""
+    out = media_banner(path)
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", out)
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0
 
 
 def pick_frame_times(duration, chapters, n):
@@ -300,6 +318,8 @@ def extract_frames(url, outdir, duration, chapters, n):
     if not videos:
         raise RuntimeError("video download produced no file")
     video = videos[0]
+    if not duration:  # some sites (Instagram) do not report a length
+        duration = probe_duration(video)
 
     frames = []
     for i, t in enumerate(pick_frame_times(duration, chapters, n), start=1):
@@ -309,7 +329,7 @@ def extract_frames(url, outdir, duration, chapters, n):
         if subprocess.run(cmd).returncode == 0 and dest.exists():
             frames.append({"time": fmt_time(t), "seconds": round(t, 1), "path": str(dest)})
     video.unlink()  # keep the cache small; frames are what matter
-    return frames
+    return frames, duration
 
 
 def process_video(url, args, n_frames, out=None, desc_chars=2000):
@@ -381,7 +401,8 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
         "warnings": [],
     }
 
-    if not duration:
+    has_video = bool(duration or info.get("formats"))
+    if not has_video:
         manifest["warnings"].append(
             "No playable video was found (likely a photo, carousel or text post). Only the caption in "
             "`description` and the metadata are available; say so plainly.")
@@ -392,18 +413,21 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
         if vtt:
             cues, source = parse_vtt(vtt.read_text(encoding="utf-8", errors="replace")), kind + " captions"
             vtt.unlink()
-    if not cues and not args.no_whisper and duration:
+    if not cues and not args.no_whisper and has_video:
         log("No captions available; falling back to local speech-to-text." if not args.transcribe
             else "Transcribing locally as requested.")
         try:
-            cues, detected = transcribe(url, outdir, args.whisper_model, args.lang)
+            cues, detected, audio_seconds = transcribe(url, outdir, args.whisper_model, args.lang)
+            if not duration and audio_seconds:
+                duration = audio_seconds
+                manifest.update(duration_seconds=round(duration, 1), duration=fmt_time(duration))
             source = "speech-to-text (whisper %s, language %s)" % (args.whisper_model, detected)
             if cues:
                 manifest["warnings"].append(
                     "Transcript was machine-generated from the audio (no captions existed). Names and jargon may be "
                     "misheard; flag doubtful terms.")
             else:
-                manifest["warnings"].append("No speech was detected in the audio (a silent or music-only clip).")
+                manifest["warnings"].append("No speech was found: the clip is silent, music-only or has no audio track.")
         except Exception as exc:
             manifest["warnings"].append("Speech-to-text failed: %s" % exc)
     if cues:
@@ -419,10 +443,12 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
             "and tell the user the transcript was unavailable.")
 
     manifest["frames"] = []
-    if n_frames and duration:
+    if n_frames and has_video:
         log("Downloading a low-res copy and grabbing key frames...")
         try:
-            manifest["frames"] = extract_frames(url, outdir, duration, chapters, n_frames)
+            manifest["frames"], found = extract_frames(url, outdir, duration, chapters, n_frames)
+            if not duration and found:
+                manifest.update(duration_seconds=round(found, 1), duration=fmt_time(found))
         except Exception as exc:
             manifest["warnings"].append("Frame extraction failed: %s. Transcript is still available." % exc)
 

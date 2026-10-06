@@ -79,7 +79,7 @@ Claude cannot stream video, so "watching" means three inputs: metadata, a timest
 
    ## Key Takeaways
 
-   - [m:ss](<url>&t=<seconds>s) <point>
+   - [m:ss](<url>&t=<seconds>s) <point>   (plain `[m:ss] <point>` off YouTube)
 
    ## On screen
 
@@ -96,14 +96,14 @@ Claude cannot stream video, so "watching" means three inputs: metadata, a timest
 
    Include `## Questions asked` only when the user asked something specific beyond a summary. A plain "summarize it" is not a question to record.
 
-   Make each timestamp a link that jumps to that moment (`&t=<seconds>s` for a `watch?v=` URL, `?t=<seconds>` for a `youtu.be` URL). Drop sections that would be empty. Write plainly: short sentences, no em dashes, no filler. Only include facts that are in the video.
+   On YouTube, make each timestamp a link that jumps to that moment (`&t=<seconds>s` for a `watch?v=` URL, `?t=<seconds>` for a `youtu.be` URL). Other sites have no jump-to-time links, so write a plain `[m:ss]` there. Drop sections that would be empty. Write plainly: short sentences, no em dashes, no filler. Only include facts that are in the video.
 
 ## Other platforms
 
 The same steps work for any link the downloader supports. The manifest's `platform` field says which site it came from. Expect these results:
 
 - **Facebook and Reddit videos** work without a login. A silent clip has no transcript.
-- **Instagram reels, TikTok, X and Vimeo** often need a login or block automated requests. By default no login is used, so the script may return `error_kind: login_or_blocked`. Tell the user which site refused and that it asked for a login. Do not retry with their browser session on your own.
+- **Instagram reels, TikTok, X and Vimeo** are hit or miss. A public Instagram reel worked with no login in testing, and the script reads its length from the file because Instagram does not report one. Other posts need a login or block automated requests. By default no login is used, so the script may return `error_kind: login_or_blocked`. Tell the user which site refused and that it asked for a login. Do not retry with their browser session on your own.
 - **Photo, carousel and text posts** have no video. The script warns about this. Report only the caption (in `description`) and the metadata, say there was nothing to watch, and do not invent what the images show.
 - **Playlists** are YouTube only.
 

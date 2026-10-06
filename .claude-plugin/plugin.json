@@ -1,6 +1,6 @@
 {
   "name": "video-watcher",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Watches videos for you (YouTube, plus Facebook, Reddit and more): pulls the transcript and key frames, then summarizes or answers questions about the video.",
   "author": {
     "name": "Lucas Walsh",
