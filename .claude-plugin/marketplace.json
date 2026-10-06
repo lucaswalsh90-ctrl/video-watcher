@@ -1,0 +1,13 @@
+{
+  "name": "claude-video-local",
+  "owner": {
+    "name": "Lucas Walsh"
+  },
+  "plugins": [
+    {
+      "name": "claude-video",
+      "source": "./",
+      "description": "Watches YouTube videos for you: pulls the transcript and key frames, then summarizes or answers questions about the video."
+    }
+  ]
+}

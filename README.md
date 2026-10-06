@@ -1,0 +1,70 @@
+# claude-video
+
+A Claude Code plugin that watches YouTube videos for you. Paste a link, ask a question or ask for a summary, and Claude reads the video's transcript and looks at key frames before it answers.
+
+## What "watching" means here
+
+Claude can't stream video, so the plugin collects three things:
+
+1. **Metadata**: title, channel, length, description and chapters.
+2. **Transcript**: the video's captions, grouped into timestamped paragraphs. Creator-written captions are used when they exist, otherwise YouTube's auto-generated ones.
+3. **Key frames**: screenshots taken at chapter starts, or evenly spaced when the video has no chapters. Claude looks at them to catch slides, code, charts and demos that the audio doesn't describe.
+
+Answers cite `[m:ss]` timestamps so you can jump to the moment.
+
+## Install
+
+Permanent install from this folder:
+
+```bash
+claude plugin marketplace add ~/claude-video
+claude plugin install claude-video@claude-video-local
+```
+
+The installed copy is a snapshot. After editing files here, run `claude plugin update claude-video@claude-video-local` to refresh it.
+
+To test without installing, load it for one session:
+
+```bash
+claude --plugin-dir ~/claude-video
+```
+
+## Use
+
+```
+/claude-video:watch https://www.youtube.com/watch?v=VIDEO_ID
+/claude-video:watch https://youtu.be/VIDEO_ID what tools does the speaker recommend?
+```
+
+You can also paste a YouTube link into a normal message and ask about it. The skill triggers on its own.
+
+## Requirements
+
+- macOS or Linux with Python 3.10 or newer on the path (3.9 gets an outdated `yt-dlp` that YouTube rejects).
+- Internet access.
+
+No other install is needed. On first run the plugin creates a private environment in `~/.claude-video/venv` and installs `yt-dlp` and `imageio-ffmpeg` (which bundles ffmpeg) there. The first video with no captions also installs `faster-whisper` and downloads a Whisper model (about 150 MB for `base`) into `~/.cache/huggingface`. Nothing is installed system-wide. Downloaded transcripts and frames are cached in `~/.claude-video/cache/<video id>/`, and the video file itself is deleted after the frames are cut.
+
+## Script options
+
+The skill calls `scripts/watch.py`. You can also run it by hand:
+
+| Flag | What it does |
+|------|--------------|
+| `--no-frames` | Transcript and metadata only. Faster, good for talks and podcasts. |
+| `--frames N` | Number of key frames (default 12). |
+| `--lang xx` | Caption language (default `en`). |
+| `--transcribe` | Skip captions and transcribe the audio locally. |
+| `--no-whisper` | Never fall back to speech-to-text. |
+| `--whisper-model X` | `tiny`, `base` (default), `small` or `medium`. Bigger is slower and more accurate. |
+| `--refresh` | Ignore the cache and fetch again. |
+| `--upgrade` | Update `yt-dlp`. Try this when YouTube starts returning errors. |
+
+## Limits
+
+- Frames are samples, so a brief on-screen detail between two frames can be missed.
+- Audio beyond speech (music, tone) isn't analyzed.
+- A video with no captions is transcribed on your computer with Whisper. It's free and private, but it mishears names and jargon more often than real captions do.
+- Private, members-only, age-restricted and live videos can't be fetched.
+- Playlists aren't supported. Pass one video at a time.
+- Very long videos work but produce long transcripts. Ask about a specific section for better answers.

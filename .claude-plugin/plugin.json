@@ -1,0 +1,11 @@
+{
+  "name": "claude-video",
+  "version": "0.1.0",
+  "description": "Watches YouTube videos for you: pulls the transcript and key frames, then summarizes or answers questions about the video.",
+  "author": {
+    "name": "Lucas Walsh",
+    "email": "291989042+lucaswalsh90-ctrl@users.noreply.github.com"
+  },
+  "license": "MIT",
+  "keywords": ["youtube", "video", "transcript", "summarize", "frames"]
+}

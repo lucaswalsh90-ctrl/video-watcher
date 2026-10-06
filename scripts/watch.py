@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""claude-video: fetch a YouTube video's metadata, transcript and key frames.
+
+Usage:
+    watch.py URL [--frames N] [--no-frames] [--lang en] [--transcribe]
+                 [--no-whisper] [--whisper-model base] [--out DIR] [--refresh] [--upgrade]
+
+Prints one JSON manifest to stdout. Progress and warnings go to stderr.
+On first run it creates a private virtualenv at ~/.claude-video/venv and
+installs yt-dlp and imageio-ffmpeg (which bundles ffmpeg). Videos with no
+captions are transcribed locally with faster-whisper, installed on first use.
+Nothing is installed system-wide.
+"""
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home() / ".claude-video"
+VENV = HOME / "venv"
+CACHE = HOME / "cache"
+PACKAGES = ["yt-dlp", "imageio-ffmpeg"]
+
+
+def log(msg):
+    print(msg, file=sys.stderr)
+
+
+def fail(msg, code=1):
+    print(json.dumps({"ok": False, "error": msg}, indent=2))
+    sys.exit(code)
+
+
+def find_modern_python():
+    """yt-dlp needs Python 3.10+ to stay current; macOS ships 3.9, which gets stale builds."""
+    for minor in (14, 13, 12, 11, 10):
+        name = "python3.%d" % minor
+        for found in (shutil.which(name), str(Path.home() / ".local" / "bin" / name)):
+            if found and Path(found).exists():
+                return found
+    if sys.version_info >= (3, 10):
+        return sys.executable
+    fail("Python 3.10 or newer is required (found %d.%d). Install one, for example: uv python install 3.12"
+         % sys.version_info[:2])
+
+
+def pip_install(py, upgrade):
+    log("%s: %s" % ("Upgrading" if upgrade else "Installing", ", ".join(PACKAGES)))
+    cmd = [str(py), "-m", "pip", "install", "-q", "--disable-pip-version-check"]
+    subprocess.run(cmd + (["--upgrade"] if upgrade else []) + PACKAGES, check=True)
+
+
+def ensure_env(upgrade=False):
+    """Re-run this script inside a private venv that has the dependencies.
+
+    The venv is created and filled once. After that the script jumps straight
+    into it with no network calls, unless --upgrade was passed.
+    """
+    py = VENV / "bin" / "python"
+    if os.environ.get("CLAUDE_VIDEO_BOOTSTRAPPED"):
+        try:
+            import yt_dlp  # noqa: F401
+            import imageio_ffmpeg  # noqa: F401
+            return
+        except ImportError:
+            fail("Dependencies are missing from " + str(VENV) + ". Delete that folder and rerun.")
+    if not py.exists():
+        base = find_modern_python()
+        log("First run: creating private environment at %s (using %s)" % (VENV, base))
+        HOME.mkdir(parents=True, exist_ok=True)
+        subprocess.run([base, "-m", "venv", str(VENV)], check=True)
+        upgrade = True
+    if upgrade:
+        pip_install(py, upgrade=True)
+    os.execve(str(py), [str(py)] + sys.argv, dict(os.environ, CLAUDE_VIDEO_BOOTSTRAPPED="1"))
+
+
+def fmt_time(seconds):
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+
+TS_RE = re.compile(r"^(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})\s+-->")
+
+
+def parse_vtt(text):
+    """Return a list of (start_seconds, line), dropping rolling duplicates."""
+    out = []
+    recent = []
+    start = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = TS_RE.match(line)
+        if m:
+            h = int(m.group(1) or 0)
+            start = h * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            continue
+        if start is None or not line or line.startswith(("WEBVTT", "Kind:", "Language:", "NOTE")):
+            continue
+        if line.isdigit():
+            continue
+        line = html.unescape(re.sub(r"<[^>]+>", "", line)).strip()
+        if not line or line in recent:
+            continue
+        recent = (recent + [line])[-4:]
+        out.append((start, line))
+    return out
+
+
+def build_transcript(cues, block_seconds=30):
+    """Group cues into paragraphs, each prefixed with a [m:ss] timestamp."""
+    paras = []
+    cur_start = None
+    cur = []
+    for start, line in cues:
+        if cur_start is None:
+            cur_start = start
+        if start - cur_start >= block_seconds and cur:
+            paras.append("[%s] %s" % (fmt_time(cur_start), " ".join(cur)))
+            cur_start, cur = start, []
+        cur.append(line)
+    if cur:
+        paras.append("[%s] %s" % (fmt_time(cur_start or 0), " ".join(cur)))
+    return "\n\n".join(paras)
+
+
+def fetch_captions(url, outdir, lang):
+    """Download manual captions if present, else auto captions. Returns (path, kind)."""
+    import yt_dlp
+
+    for kind, opts in (
+        ("manual", {"writesubtitles": True, "writeautomaticsub": False}),
+        ("auto", {"writesubtitles": False, "writeautomaticsub": True}),
+    ):
+        base = {
+            "skip_download": True,
+            "subtitleslangs": [lang, lang + "-*"],
+            "subtitlesformat": "vtt",
+            "outtmpl": str(outdir / "captions.%(ext)s"),
+            "quiet": True,
+            "noprogress": True,
+            "no_warnings": True,
+        }
+        base.update(opts)
+        try:
+            with yt_dlp.YoutubeDL(base) as ydl:
+                ydl.download([url])
+        except Exception as exc:  # network blip or no captions: try next kind
+            log("captions (%s) failed: %s" % (kind, exc))
+        found = sorted(outdir.glob("captions.*.vtt"))
+        if found:
+            return found[0], kind
+    return None, None
+
+
+def download_with_retry(url, opts):
+    import yt_dlp
+
+    for attempt in (1, 2, 3):  # YouTube sometimes answers 403 once, then lets the retry through
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            return
+        except Exception as exc:
+            if attempt == 3:
+                raise
+            log("download attempt %d failed (%s); retrying" % (attempt, exc))
+            time.sleep(2 * attempt)
+
+
+def ensure_whisper():
+    """Install faster-whisper into the private venv the first time it is needed."""
+    try:
+        import faster_whisper  # noqa: F401
+    except ImportError:
+        log("Installing faster-whisper (one time, for videos without captions)...")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                        "faster-whisper"], check=True)
+
+
+def transcribe(url, outdir, model_name, lang):
+    """Local speech-to-text. Returns (cues, detected_language). Runs on CPU, no account or key needed."""
+    ensure_whisper()
+    from faster_whisper import WhisperModel
+
+    audio_opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio/worst",
+        "outtmpl": str(outdir / "audio.%(ext)s"),
+        "quiet": True,
+        "noprogress": True,
+        "no_warnings": True,
+    }
+    download_with_retry(url, audio_opts)
+    audios = [p for p in outdir.glob("audio.*") if p.suffix not in (".part", ".ytdl")]
+    if not audios:
+        raise RuntimeError("audio download produced no file")
+    audio = audios[0]
+
+    log("Transcribing with Whisper '%s' (the first run also downloads the model)..." % model_name)
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    segments, info = model.transcribe(str(audio), language=lang, vad_filter=True, beam_size=1)
+    cues = []
+    next_report = 300
+    for seg in segments:
+        text = seg.text.strip()
+        if text:
+            cues.append((seg.start, text))
+        if seg.end >= next_report:
+            log("  transcribed up to %s" % fmt_time(seg.end))
+            next_report += 300
+    audio.unlink()
+    return cues, info.language
+
+
+def pick_frame_times(duration, chapters, n):
+    """Chapter starts if the video has chapters, otherwise even spacing."""
+    if chapters:
+        times = [c["start_time"] + min(3, max(0.0, (c.get("end_time", duration) - c["start_time"]) / 3.0))
+                 for c in chapters]
+        if len(times) > n:
+            step = len(times) / float(n)
+            times = [times[int(i * step)] for i in range(n)]
+    else:
+        times = [duration * (i + 0.5) / n for i in range(n)]
+    return [t for t in times if t < duration]
+
+
+def extract_frames(url, outdir, duration, chapters, n):
+    import imageio_ffmpeg
+    import yt_dlp
+
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    video_tmpl = str(outdir / "video.%(ext)s")
+    opts = {
+        "format": "bv*[height<=480]/b[height<=480]/worst",
+        "outtmpl": video_tmpl,
+        "quiet": True,
+        "noprogress": True,
+        "no_warnings": True,
+    }
+    download_with_retry(url, opts)
+    videos = [p for p in outdir.glob("video.*") if p.suffix not in (".part", ".ytdl")]
+    if not videos:
+        raise RuntimeError("video download produced no file")
+    video = videos[0]
+
+    frames = []
+    for i, t in enumerate(pick_frame_times(duration, chapters, n), start=1):
+        dest = outdir / ("frame_%02d_%s.jpg" % (i, fmt_time(t).replace(":", "m") + "s"))
+        cmd = [ffmpeg, "-y", "-loglevel", "error", "-ss", "%.2f" % t, "-i", str(video),
+               "-frames:v", "1", "-vf", "scale=768:-2", "-q:v", "4", str(dest)]
+        if subprocess.run(cmd).returncode == 0 and dest.exists():
+            frames.append({"time": fmt_time(t), "seconds": round(t, 1), "path": str(dest)})
+    video.unlink()  # keep the cache small; frames are what matter
+    return frames
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("url")
+    parser.add_argument("--frames", type=int, default=12, help="max key frames to extract (default 12)")
+    parser.add_argument("--no-frames", action="store_true", help="transcript and metadata only (fast)")
+    parser.add_argument("--lang", help="caption language (default en; speech-to-text auto-detects if unset)")
+    parser.add_argument("--transcribe", action="store_true",
+                        help="skip captions and always transcribe the audio locally")
+    parser.add_argument("--no-whisper", action="store_true",
+                        help="never fall back to speech-to-text when captions are missing")
+    parser.add_argument("--whisper-model", default="base",
+                        help="Whisper size: tiny, base, small, medium (default base; bigger is slower but more accurate)")
+    parser.add_argument("--out", help="output dir (default ~/.claude-video/cache/<video id>)")
+    parser.add_argument("--refresh", action="store_true", help="ignore the cache and fetch again")
+    parser.add_argument("--upgrade", action="store_true",
+                        help="update yt-dlp first (try this when YouTube starts rejecting requests)")
+    args = parser.parse_args()
+
+    if not re.match(r"^https?://", args.url):
+        fail("Expected a full http(s) video URL, got: " + args.url)
+
+    ensure_env(upgrade=args.upgrade)
+    import yt_dlp
+
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True,
+                               "extract_flat": "in_playlist"}) as ydl:
+            info = ydl.extract_info(args.url, download=False)
+    except Exception as exc:
+        fail("Could not read the video (private, age-restricted, region-locked, a bad link, or YouTube "
+             "changed something and yt-dlp is out of date; retry once with --upgrade): %s" % exc)
+
+    if info.get("_type") == "playlist":
+        fail("That link is a playlist. Pass a single video URL.")
+    if info.get("is_live"):
+        fail("That video is a live stream; wait until it ends.")
+
+    vid = info["id"]
+    outdir = Path(args.out).expanduser() if args.out else CACHE / vid
+    outdir.mkdir(parents=True, exist_ok=True)
+    duration = info.get("duration") or 0
+    chapters = info.get("chapters") or []
+
+    manifest_path = outdir / "manifest.json"
+    if manifest_path.exists() and not args.refresh:
+        cached = json.loads(manifest_path.read_text())
+        if args.no_frames or cached.get("frames"):
+            cached["from_cache"] = True
+            print(json.dumps(cached, indent=2))
+            return
+
+    manifest = {
+        "ok": True,
+        "id": vid,
+        "url": info.get("webpage_url") or args.url,
+        "title": info.get("title"),
+        "channel": info.get("channel") or info.get("uploader"),
+        "upload_date": info.get("upload_date"),
+        "duration_seconds": duration,
+        "duration": fmt_time(duration),
+        "view_count": info.get("view_count"),
+        "description": (info.get("description") or "")[:2000],
+        "chapters": [{"time": fmt_time(c["start_time"]), "title": c.get("title")} for c in chapters],
+        "dir": str(outdir),
+        "warnings": [],
+    }
+
+    cues, source = None, None
+    if not args.transcribe:
+        log("Fetching captions...")
+        vtt, kind = fetch_captions(args.url, outdir, args.lang or "en")
+        if vtt:
+            cues, source = parse_vtt(vtt.read_text(encoding="utf-8", errors="replace")), kind + " captions"
+            vtt.unlink()
+    if not cues and not args.no_whisper and duration:
+        log("No captions available; falling back to local speech-to-text." if not args.transcribe
+            else "Transcribing locally as requested.")
+        try:
+            cues, detected = transcribe(args.url, outdir, args.whisper_model, args.lang)
+            source = "speech-to-text (whisper %s, language %s)" % (args.whisper_model, detected)
+            manifest["warnings"].append(
+                "Transcript was machine-generated from the audio (no captions existed). Names and jargon may be "
+                "misheard; flag doubtful terms.")
+        except Exception as exc:
+            manifest["warnings"].append("Speech-to-text failed: %s" % exc)
+    if cues:
+        transcript = build_transcript(cues)
+        tpath = outdir / "transcript.txt"
+        tpath.write_text(transcript, encoding="utf-8")
+        manifest.update(transcript_path=str(tpath), transcript_source=source,
+                        transcript_words=len(transcript.split()))
+    else:
+        manifest.update(transcript_path=None, transcript_source=None)
+        manifest["warnings"].append(
+            "No transcript available. Rely on the frames, title and description, "
+            "and tell the user the transcript was unavailable.")
+
+    manifest["frames"] = []
+    if not args.no_frames and duration:
+        log("Downloading a low-res copy and grabbing key frames...")
+        try:
+            manifest["frames"] = extract_frames(args.url, outdir, duration, chapters, max(1, args.frames))
+        except Exception as exc:
+            manifest["warnings"].append("Frame extraction failed: %s. Transcript is still available." % exc)
+
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == "__main__":
+    main()
