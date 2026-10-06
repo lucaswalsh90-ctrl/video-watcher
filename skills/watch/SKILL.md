@@ -19,7 +19,7 @@ Claude cannot stream video, so "watching" means three inputs: metadata, a timest
    python3 ${CLAUDE_PLUGIN_ROOT}/scripts/watch.py "<url>"
    ```
 
-   The first run sets up a private environment in `~/.claude-video/` and takes a minute. Later runs are fast, and repeat URLs come from cache. The script prints a JSON manifest.
+   The first run sets up a private environment in `~/.video-watcher/` and takes a minute. Later runs are fast, and repeat URLs come from cache. The script prints a JSON manifest.
 
    Useful flags:
    - `--no-frames`: transcript and metadata only. Use for talk-style videos (podcasts, interviews, lectures with no slides) or when speed matters.
@@ -150,7 +150,7 @@ The manifest `dir` holds the transcript and frames. For follow-ups about the sam
 
 ## Vault location
 
-Notes go to `~/Documents/Research Vault/raw/` by default. The user can point the plugin elsewhere by setting the `CLAUDE_VIDEO_VAULT` environment variable to a vault folder that contains a `raw/` subfolder.
+Notes go to `~/Documents/Research Vault/raw/` by default. The user can point the plugin elsewhere by setting the `VIDEO_WATCHER_VAULT` environment variable to a vault folder that contains a `raw/` subfolder.
 
 ## Limits to mention when relevant
 

@@ -1,4 +1,4 @@
-# claude-video
+# video-watcher
 
 A Claude Code plugin that watches YouTube videos for you. Paste a link, ask a question or ask for a summary, and Claude reads the video's transcript and looks at key frames before it answers.
 
@@ -17,23 +17,23 @@ Answers cite `[m:ss]` timestamps so you can jump to the moment.
 Permanent install from this folder:
 
 ```bash
-claude plugin marketplace add ~/claude-video
-claude plugin install claude-video@claude-video-local
+claude plugin marketplace add ~/video-watcher
+claude plugin install video-watcher@video-watcher-local
 ```
 
-The installed copy is a snapshot. After editing files here, run `claude plugin update claude-video@claude-video-local` to refresh it.
+The installed copy is a snapshot. After editing files here, run `claude plugin update video-watcher@video-watcher-local` to refresh it.
 
 To test without installing, load it for one session:
 
 ```bash
-claude --plugin-dir ~/claude-video
+claude --plugin-dir ~/video-watcher
 ```
 
 ## Use
 
 ```
-/claude-video:watch https://www.youtube.com/watch?v=VIDEO_ID
-/claude-video:watch https://youtu.be/VIDEO_ID what tools does the speaker recommend?
+/video-watcher:watch https://www.youtube.com/watch?v=VIDEO_ID
+/video-watcher:watch https://youtu.be/VIDEO_ID what tools does the speaker recommend?
 ```
 
 You can also paste a YouTube link into a normal message and ask about it. The skill triggers on its own.
@@ -43,8 +43,8 @@ You can also paste a YouTube link into a normal message and ask about it. The sk
 Paste a playlist link (`youtube.com/playlist?list=...`) and ask for a summary:
 
 ```
-/claude-video:watch https://www.youtube.com/playlist?list=PLAYLIST_ID
-/claude-video:watch https://www.youtube.com/playlist?list=PLAYLIST_ID just videos 3 to 5
+/video-watcher:watch https://www.youtube.com/playlist?list=PLAYLIST_ID
+/video-watcher:watch https://www.youtube.com/playlist?list=PLAYLIST_ID just videos 3 to 5
 ```
 
 - The first 10 videos are processed, transcript only. Claude tells you how many are left, and you can ask for the next batch.
@@ -59,14 +59,14 @@ Every video Claude watches leaves a markdown note in `~/Documents/Research Vault
 
 The plugin only writes to `raw/`, which is the inbox. Filing notes into the wiki is the vault's separate "compile" step.
 
-To use a different vault, set `CLAUDE_VIDEO_VAULT` to a folder that contains a `raw/` subfolder. If no such folder exists, the plugin skips saving. Tell Claude "don't save this one" to skip a single video.
+To use a different vault, set `VIDEO_WATCHER_VAULT` to a folder that contains a `raw/` subfolder. If no such folder exists, the plugin skips saving. Tell Claude "don't save this one" to skip a single video.
 
 ## Requirements
 
 - macOS or Linux with Python 3.10 or newer on the path (3.9 gets an outdated `yt-dlp` that YouTube rejects).
 - Internet access.
 
-No other install is needed. On first run the plugin creates a private environment in `~/.claude-video/venv` and installs `yt-dlp` and `imageio-ffmpeg` (which bundles ffmpeg) there. The first video with no captions also installs `faster-whisper` and downloads a Whisper model (about 150 MB for `base`) into `~/.cache/huggingface`. Nothing is installed system-wide. Downloaded transcripts and frames are cached in `~/.claude-video/cache/<video id>/`, and the video file itself is deleted after the frames are cut.
+No other install is needed. On first run the plugin creates a private environment in `~/.video-watcher/venv` and installs `yt-dlp` and `imageio-ffmpeg` (which bundles ffmpeg) there. The first video with no captions also installs `faster-whisper` and downloads a Whisper model (about 150 MB for `base`) into `~/.cache/huggingface`. Nothing is installed system-wide. Downloaded transcripts and frames are cached in `~/.video-watcher/cache/<video id>/`, and the video file itself is deleted after the frames are cut.
 
 ## Script options
 

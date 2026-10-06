@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""claude-video: fetch a YouTube video's metadata, transcript and key frames.
+"""video-watcher: fetch a YouTube video's metadata, transcript and key frames.
 
 Usage:
     watch.py URL [--frames N] [--no-frames] [--lang en] [--transcribe]
@@ -9,7 +9,7 @@ Usage:
 A /playlist?list=... URL is processed video by video (capped, transcript only by default).
 
 Prints one JSON manifest to stdout. Progress and warnings go to stderr.
-On first run it creates a private virtualenv at ~/.claude-video/venv and
+On first run it creates a private virtualenv at ~/.video-watcher/venv and
 installs yt-dlp and imageio-ffmpeg (which bundles ffmpeg). Videos with no
 captions are transcribed locally with faster-whisper, installed on first use.
 Nothing is installed system-wide.
@@ -27,7 +27,7 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-HOME = Path.home() / ".claude-video"
+HOME = Path.home() / ".video-watcher"
 VENV = HOME / "venv"
 CACHE = HOME / "cache"
 PACKAGES = ["yt-dlp", "imageio-ffmpeg"]
@@ -68,7 +68,7 @@ def ensure_env(upgrade=False):
     into it with no network calls, unless --upgrade was passed.
     """
     py = VENV / "bin" / "python"
-    if os.environ.get("CLAUDE_VIDEO_BOOTSTRAPPED"):
+    if os.environ.get("VIDEO_WATCHER_BOOTSTRAPPED"):
         try:
             import yt_dlp  # noqa: F401
             import imageio_ffmpeg  # noqa: F401
@@ -83,7 +83,7 @@ def ensure_env(upgrade=False):
         upgrade = True
     if upgrade:
         pip_install(py, upgrade=True)
-    os.execve(str(py), [str(py)] + sys.argv, dict(os.environ, CLAUDE_VIDEO_BOOTSTRAPPED="1"))
+    os.execve(str(py), [str(py)] + sys.argv, dict(os.environ, VIDEO_WATCHER_BOOTSTRAPPED="1"))
 
 
 def fmt_time(seconds):
@@ -97,10 +97,10 @@ def add_note_info(manifest):
     """Tell the skill where this video's vault note belongs.
 
     The vault is a folder whose raw/ subfolder is the inbox (Research Vault
-    convention). Override the location with CLAUDE_VIDEO_VAULT. If raw/ does
+    convention). Override the location with VIDEO_WATCHER_VAULT. If raw/ does
     not exist, note_path is None and the skill skips saving.
     """
-    vault = Path(os.environ.get("CLAUDE_VIDEO_VAULT", "~/Documents/Research Vault")).expanduser()
+    vault = Path(os.environ.get("VIDEO_WATCHER_VAULT", "~/Documents/Research Vault")).expanduser()
     raw = vault / "raw"
     if not raw.is_dir():
         manifest.update(note_path=None, note_exists=False)
@@ -113,7 +113,7 @@ def add_note_info(manifest):
 
 def add_playlist_note_info(result):
     """Where the playlist's overview note belongs (same vault rules as add_note_info)."""
-    vault = Path(os.environ.get("CLAUDE_VIDEO_VAULT", "~/Documents/Research Vault")).expanduser()
+    vault = Path(os.environ.get("VIDEO_WATCHER_VAULT", "~/Documents/Research Vault")).expanduser()
     raw = vault / "raw"
     if not raw.is_dir() or not result.get("id"):
         result.update(note_path=None, note_exists=False)
@@ -332,6 +332,12 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
         cached = json.loads(manifest_path.read_text())
         if not n_frames or cached.get("frames"):
             cached["from_cache"] = True
+            # Stored paths are absolute; re-point them at where the cache lives now (it may have moved).
+            cached["dir"] = str(outdir)
+            if cached.get("transcript_path"):
+                cached["transcript_path"] = str(outdir / Path(cached["transcript_path"]).name)
+            for frame in cached.get("frames") or []:
+                frame["path"] = str(outdir / Path(frame["path"]).name)
             cached["description"] = (cached.get("description") or "")[:desc_chars]
             add_note_info(cached)
             return cached
@@ -496,7 +502,7 @@ def main():
     parser.add_argument("--items", help="playlist positions to process, e.g. 1-5,8,10- (default: from the start)")
     parser.add_argument("--max-videos", type=int, default=10,
                         help="most videos to process per playlist call (default 10)")
-    parser.add_argument("--out", help="output dir for a single video (default ~/.claude-video/cache/<video id>)")
+    parser.add_argument("--out", help="output dir for a single video (default ~/.video-watcher/cache/<video id>)")
     parser.add_argument("--refresh", action="store_true", help="ignore the cache and fetch again")
     parser.add_argument("--upgrade", action="store_true",
                         help="update yt-dlp first (try this when YouTube starts rejecting requests)")
@@ -515,7 +521,7 @@ def main():
         if not list_id:
             fail("No playlist id found in that link (expected ...?list=ID).")
         if args.out:
-            log("Ignoring --out for playlists; files go to ~/.claude-video/cache/<video id>.")
+            log("Ignoring --out for playlists; files go to ~/.video-watcher/cache/<video id>.")
         result = process_playlist("https://www.youtube.com/playlist?list=" + list_id, args)
         print(json.dumps(result, indent=2))
         return
