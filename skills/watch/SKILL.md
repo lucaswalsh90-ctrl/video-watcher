@@ -2,7 +2,7 @@
 name: watch
 description: Watches a YouTube video by pulling its transcript and key frames, then summarizes it or answers questions about it. Use when the user shares a YouTube or youtu.be link, or says "watch this video", "summarize this YouTube video", "what does this video say about X", "give me the key takeaways from this video", or "what's on screen at 5:30".
 argument-hint: <youtube-url> [question or focus]
-allowed-tools: Bash, Read
+allowed-tools: Bash, Read, Write, Edit
 ---
 
 # Watch a YouTube video
@@ -44,9 +44,65 @@ Claude cannot stream video, so "watching" means three inputs: metadata, a timest
    - Auto-generated captions contain errors, especially names and jargon. Flag a doubtful term instead of silently correcting it.
    - Do not add facts that are not in the video. If the video does not cover the question, say so.
 
+7. **Save a vault note.** After answering, leave a note behind so the video is not lost. Skip this only when the user says not to save, or when `note_path` is null (no vault folder found; mention that in one line).
+
+   - **New note** (`note_exists` is false): write the file at `note_path` with the Write tool, using the template below.
+   - **Existing note** (`note_exists` is true): do not overwrite it. Read it, then append a `## Follow-up` section with the new question and answer, using Edit.
+   - The vault is a Research Vault: `raw/` is the inbox and `wiki/` belongs to the librarian step. Never write into `wiki/`. The user says "compile" later to file notes into the wiki.
+   - Tell the user the note's path in the last line of the reply.
+
+   Template for a new note:
+
+   ```markdown
+   ---
+   type: youtube-video
+   title: "<title>"
+   channel: <channel>
+   url: <url>
+   video_id: <id>
+   published: <YYYY-MM-DD from upload_date>
+   duration: <duration>
+   watched: <today, YYYY-MM-DD>
+   transcript_source: <transcript_source>
+   tags: [youtube, video-note]
+   ---
+
+   # <title>
+
+   <channel> · <duration> · [Watch on YouTube](<url>)
+
+   ## Summary
+
+   <one-paragraph gist>
+
+   ## Key Takeaways
+
+   - [m:ss](<url>&t=<seconds>s) <point>
+
+   ## On screen
+
+   <only if frames added something the transcript lacks: slides, code, charts, demos>
+
+   ## Caveats
+
+   <only if the transcript was machine-made or the video had gaps>
+
+   ## Questions asked
+
+   **<question>**: <answer>
+   ```
+
+   Include `## Questions asked` only when the user asked something specific beyond a summary. A plain "summarize it" is not a question to record.
+
+   Make each timestamp a link that jumps to that moment (`&t=<seconds>s` for a `watch?v=` URL, `?t=<seconds>` for a `youtu.be` URL). Drop sections that would be empty. Write plainly: short sentences, no em dashes, no filler. Only include facts that are in the video.
+
 ## Follow-up questions
 
-The manifest `dir` holds the transcript and frames. For follow-ups about the same video, reread those files instead of fetching again.
+The manifest `dir` holds the transcript and frames. For follow-ups about the same video, reread those files instead of fetching again, then append to the existing note as described in step 7.
+
+## Vault location
+
+Notes go to `~/Documents/Research Vault/raw/` by default. The user can point the plugin elsewhere by setting the `CLAUDE_VIDEO_VAULT` environment variable to a vault folder that contains a `raw/` subfolder.
 
 ## Limits to mention when relevant
 

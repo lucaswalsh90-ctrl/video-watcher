@@ -38,6 +38,14 @@ claude --plugin-dir ~/claude-video
 
 You can also paste a YouTube link into a normal message and ask about it. The skill triggers on its own.
 
+## Vault notes
+
+Every video Claude watches leaves a markdown note in `~/Documents/Research Vault/raw/`, named like `2026-10-06-video-title-VIDEOID.md`. The note has the summary, key takeaways with timestamps that link to that moment in the video, anything notable on screen, and any questions you asked. Watching the same video again appends a follow-up section to its note instead of making a duplicate.
+
+The plugin only writes to `raw/`, which is the inbox. Filing notes into the wiki is the vault's separate "compile" step.
+
+To use a different vault, set `CLAUDE_VIDEO_VAULT` to a folder that contains a `raw/` subfolder. If no such folder exists, the plugin skips saving. Tell Claude "don't save this one" to skip a single video.
+
 ## Requirements
 
 - macOS or Linux with Python 3.10 or newer on the path (3.9 gets an outdated `yt-dlp` that YouTube rejects).

@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import date
 from pathlib import Path
 
 HOME = Path.home() / ".claude-video"
@@ -86,6 +87,24 @@ def fmt_time(seconds):
     h, rem = divmod(seconds, 3600)
     m, s = divmod(rem, 60)
     return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+
+def add_note_info(manifest):
+    """Tell the skill where this video's vault note belongs.
+
+    The vault is a folder whose raw/ subfolder is the inbox (Research Vault
+    convention). Override the location with CLAUDE_VIDEO_VAULT. If raw/ does
+    not exist, note_path is None and the skill skips saving.
+    """
+    vault = Path(os.environ.get("CLAUDE_VIDEO_VAULT", "~/Documents/Research Vault")).expanduser()
+    raw = vault / "raw"
+    if not raw.is_dir():
+        manifest.update(note_path=None, note_exists=False)
+        return
+    slug = re.sub(r"[^a-z0-9]+", "-", (manifest.get("title") or "video").lower()).strip("-")[:60].strip("-")
+    existing = sorted(raw.glob("*-%s.md" % manifest["id"]))
+    path = existing[0] if existing else raw / ("%s-%s-%s.md" % (date.today().isoformat(), slug, manifest["id"]))
+    manifest.update(note_path=str(path), note_exists=bool(existing))
 
 
 TS_RE = re.compile(r"^(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})\s+-->")
@@ -311,6 +330,7 @@ def main():
         cached = json.loads(manifest_path.read_text())
         if args.no_frames or cached.get("frames"):
             cached["from_cache"] = True
+            add_note_info(cached)
             print(json.dumps(cached, indent=2))
             return
 
@@ -369,6 +389,7 @@ def main():
             manifest["warnings"].append("Frame extraction failed: %s. Transcript is still available." % exc)
 
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    add_note_info(manifest)  # after the cache write: the note location is looked up fresh on every run
     print(json.dumps(manifest, indent=2))
 
 
