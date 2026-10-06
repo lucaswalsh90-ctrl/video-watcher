@@ -1,11 +1,11 @@
 ---
 name: watch
-description: Watches a YouTube video or playlist by pulling transcripts and key frames, then summarizes it or answers questions about it. Use when the user shares a YouTube or youtu.be link, or says "watch this video", "summarize this YouTube video", "summarize this playlist", "what does this video say about X", "give me the key takeaways from this video", or "what's on screen at 5:30".
-argument-hint: <youtube-video-or-playlist-url> [question or focus]
+description: Watches a video by pulling its transcript and key frames, then summarizes it or answers questions about it. Works on YouTube (including playlists), Facebook, Reddit, and Instagram, TikTok, X and other sites when they allow it. Use when the user shares a video link, or says "watch this video", "summarize this YouTube video", "summarize this reel", "what does this TikTok say", "summarize this playlist", "what does this video say about X", "give me the key takeaways from this video", or "what's on screen at 5:30".
+argument-hint: <video-or-playlist-url> [question or focus]
 allowed-tools: Bash, Read, Write, Edit
 ---
 
-# Watch a YouTube video
+# Watch a video
 
 Claude cannot stream video, so "watching" means three inputs: metadata, a timestamped transcript, and a handful of key frames. Read all three, then answer.
 
@@ -30,6 +30,7 @@ Claude cannot stream video, so "watching" means three inputs: metadata, a timest
    - `--whisper-model small`: slower, more accurate speech-to-text (default `base`). Use for heavy accents, jargon or names.
    - `--refresh`: skip the cache.
    - `--upgrade`: update the downloader.
+   - `--cookies-from-browser chrome`: use the user's logged-in browser session. See "Other platforms" below. Never add this on your own.
 
 3. **Handle failures.** If the link is a playlist, follow the Playlists section below instead of steps 4 to 7 as written. If `ok` is false, tell the user the `error` in plain words (private video, age restriction, live stream, playlist link) and stop. Do not guess at the content. If the error mentions an outdated downloader or the video should be public, rerun once with `--upgrade` before giving up. YouTube changes often and old versions break.
 
@@ -55,21 +56,22 @@ Claude cannot stream video, so "watching" means three inputs: metadata, a timest
 
    ```markdown
    ---
-   type: youtube-video
+   type: video-note
+   platform: <platform>
    title: "<title>"
    channel: <channel>
    url: <url>
    video_id: <id>
-   published: <YYYY-MM-DD from upload_date>
+   published: <YYYY-MM-DD from upload_date, or leave out if missing>
    duration: <duration>
    watched: <today, YYYY-MM-DD>
    transcript_source: <transcript_source>
-   tags: [youtube, video-note]
+   tags: [video, <platform>]
    ---
 
    # <title>
 
-   <channel> · <duration> · [Watch on YouTube](<url>)
+   <channel> · <duration> · [Watch on <Platform>](<url>)
 
    ## Summary
 
@@ -95,6 +97,17 @@ Claude cannot stream video, so "watching" means three inputs: metadata, a timest
    Include `## Questions asked` only when the user asked something specific beyond a summary. A plain "summarize it" is not a question to record.
 
    Make each timestamp a link that jumps to that moment (`&t=<seconds>s` for a `watch?v=` URL, `?t=<seconds>` for a `youtu.be` URL). Drop sections that would be empty. Write plainly: short sentences, no em dashes, no filler. Only include facts that are in the video.
+
+## Other platforms
+
+The same steps work for any link the downloader supports. The manifest's `platform` field says which site it came from. Expect these results:
+
+- **Facebook and Reddit videos** work without a login. A silent clip has no transcript.
+- **Instagram reels, TikTok, X and Vimeo** often need a login or block automated requests. By default no login is used, so the script may return `error_kind: login_or_blocked`. Tell the user which site refused and that it asked for a login. Do not retry with their browser session on your own.
+- **Photo, carousel and text posts** have no video. The script warns about this. Report only the caption (in `description`) and the metadata, say there was nothing to watch, and do not invent what the images show.
+- **Playlists** are YouTube only.
+
+**Using the user's browser login (`--cookies-from-browser`).** Add this flag only when the user explicitly asks for it in this conversation, for a specific link. Before running it, tell them in one line what it does: the script reads their logged-in browser session to fetch that one post, and Instagram, TikTok and similar sites can flag or restrict an account for automated access. If they agree, run it with their browser name (usually `chrome`). On macOS the system may ask them to approve keychain access; they approve that themselves. Never save, print or copy cookie values anywhere.
 
 ## Playlists
 

@@ -1,6 +1,6 @@
 # video-watcher
 
-A Claude Code plugin that watches YouTube videos for you. Paste a link, ask a question or ask for a summary, and Claude reads the video's transcript and looks at key frames before it answers.
+A Claude Code plugin that watches videos for you. Paste a link from YouTube or another supported site, ask a question or ask for a summary, and Claude reads the video's transcript and looks at key frames before it answers.
 
 ## What "watching" means here
 
@@ -36,7 +36,23 @@ claude --plugin-dir ~/video-watcher
 /video-watcher:watch https://youtu.be/VIDEO_ID what tools does the speaker recommend?
 ```
 
-You can also paste a YouTube link into a normal message and ask about it. The skill triggers on its own.
+You can also paste a video link into a normal message and ask about it. The skill triggers on its own.
+
+## Other platforms
+
+The same engine handles any site the downloader (`yt-dlp`) supports. What to expect, from testing:
+
+| Site | Result |
+|------|--------|
+| YouTube | Full support, including playlists. |
+| Facebook | Works without a login. Tested end to end. |
+| Reddit | Works without a login. A silent clip has no transcript. |
+| Instagram, TikTok, X, Vimeo | Often need a login or block automated requests. Public posts sometimes work, so try the link. |
+| Photo, carousel and text posts | No video to watch. Claude reports the caption and metadata only. |
+
+When a site refuses, Claude says which one and that it asked for a login. No login is used by default.
+
+**Using your own browser login (opt-in).** You can ask Claude to retry a specific link with `--cookies-from-browser chrome`. The script then reads your logged-in browser session to fetch that one post. Claude only does this when you ask for it. Be aware that Instagram, TikTok and similar sites can flag or restrict an account for automated access, and on macOS the system may ask you to approve keychain access. Cookie values are never printed or saved.
 
 ## Playlists
 
@@ -85,6 +101,7 @@ The skill calls `scripts/watch.py`. You can also run it by hand:
 | `--items 1-5,8,10-` | Playlists only: which positions to process. |
 | `--max-videos N` | Playlists only: most videos per call (default 10). |
 | `--playlist` | Treat a `watch?v=...&list=...` link as the whole playlist. |
+| `--cookies-from-browser X` | Use that browser's login session (`chrome`, `firefox`, `safari`, `edge`, `brave`). Off unless you pass it. |
 
 ## Limits
 

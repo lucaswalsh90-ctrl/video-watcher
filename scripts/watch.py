@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""video-watcher: fetch a YouTube video's metadata, transcript and key frames.
+"""video-watcher: fetch a video's metadata, transcript and key frames (YouTube, plus Facebook, Reddit,
+Instagram, TikTok, X and other sites yt-dlp supports).
 
 Usage:
     watch.py URL [--frames N] [--no-frames] [--lang en] [--transcribe]
                  [--no-whisper] [--whisper-model base] [--out DIR] [--refresh] [--upgrade]
                  [--playlist] [--items 1-5,8] [--max-videos 10]
+                 [--cookies-from-browser chrome]
 
 A /playlist?list=... URL is processed video by video (capped, transcript only by default).
 
@@ -31,6 +33,14 @@ HOME = Path.home() / ".video-watcher"
 VENV = HOME / "venv"
 CACHE = HOME / "cache"
 PACKAGES = ["yt-dlp", "imageio-ffmpeg"]
+
+
+COOKIES_FROM = None  # set by --cookies-from-browser; off unless the user asks for it
+
+
+def cookie_opts():
+    """yt-dlp options that borrow a logged-in browser session. Empty unless the user opted in."""
+    return {"cookiesfrombrowser": (COOKIES_FROM,)} if COOKIES_FROM else {}
 
 
 def log(msg):
@@ -182,6 +192,7 @@ def fetch_captions(url, outdir, lang):
             "subtitlesformat": "vtt",
             "outtmpl": str(outdir / "captions.%(ext)s"),
             "quiet": True,
+            **cookie_opts(),
             "noprogress": True,
             "no_warnings": True,
         }
@@ -231,6 +242,7 @@ def transcribe(url, outdir, model_name, lang):
         "format": "bestaudio[ext=m4a]/bestaudio/worst",
         "outtmpl": str(outdir / "audio.%(ext)s"),
         "quiet": True,
+        **cookie_opts(),
         "noprogress": True,
         "no_warnings": True,
     }
@@ -279,6 +291,7 @@ def extract_frames(url, outdir, duration, chapters, n):
         "format": "bv*[height<=480]/b[height<=480]/worst",
         "outtmpl": video_tmpl,
         "quiet": True,
+        **cookie_opts(),
         "noprogress": True,
         "no_warnings": True,
     }
@@ -307,13 +320,20 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
     import yt_dlp
 
     try:
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True,
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True, **cookie_opts(),
                                "noplaylist": True}) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:
+        msg = str(exc)
+        if re.search(r"log ?in|logged|sign in|cookies|authenticat|rate.?limit|blocked|checkpoint", msg, re.I):
+            return {"ok": False, "url": url, "error_kind": "login_or_blocked",
+                    "error": "The site wants a login or blocked this request (common on Instagram, TikTok, X and "
+                             "Vimeo). No login was used. If the user wants to try their own logged-in browser "
+                             "session, rerun with --cookies-from-browser chrome, but only when they ask for it: "
+                             "%s" % msg}
         return {"ok": False, "url": url,
                 "error": "Could not read the video (private, age-restricted, region-locked, a bad link, or "
-                         "YouTube changed something and yt-dlp is out of date; retry once with --upgrade): %s" % exc}
+                         "the site changed something and yt-dlp is out of date; retry once with --upgrade): %s" % msg}
 
     if info.get("_type") == "playlist":
         return {"ok": False, "url": url, "error": "That link is a playlist. Use --playlist to process it."}
@@ -332,6 +352,8 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
         cached = json.loads(manifest_path.read_text())
         if not n_frames or cached.get("frames"):
             cached["from_cache"] = True
+            if not cached.get("platform"):  # cached before this field existed
+                cached["platform"] = (info.get("extractor_key") or "unknown").lower()
             # Stored paths are absolute; re-point them at where the cache lives now (it may have moved).
             cached["dir"] = str(outdir)
             if cached.get("transcript_path"):
@@ -345,6 +367,7 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
     manifest = {
         "ok": True,
         "id": vid,
+        "platform": (info.get("extractor_key") or "unknown").lower(),
         "url": info.get("webpage_url") or url,
         "title": info.get("title"),
         "channel": info.get("channel") or info.get("uploader"),
@@ -358,6 +381,10 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
         "warnings": [],
     }
 
+    if not duration:
+        manifest["warnings"].append(
+            "No playable video was found (likely a photo, carousel or text post). Only the caption in "
+            "`description` and the metadata are available; say so plainly.")
     cues, source = None, None
     if not args.transcribe:
         log("Fetching captions...")
@@ -429,7 +456,7 @@ def process_playlist(url, args):
     import yt_dlp
 
     try:
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True,
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True, **cookie_opts(),
                                "extract_flat": "in_playlist"}) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:
@@ -507,6 +534,9 @@ def main():
                         help="most videos to process per playlist call (default 10)")
     parser.add_argument("--out", help="output dir for a single video (default ~/.video-watcher/cache/<video id>)")
     parser.add_argument("--refresh", action="store_true", help="ignore the cache and fetch again")
+    parser.add_argument("--cookies-from-browser", metavar="BROWSER",
+                        help="use the login session of a browser (chrome, firefox, safari, edge, brave) for sites "
+                             "that require login. Opt-in only; the platform may restrict the account.")
     parser.add_argument("--upgrade", action="store_true",
                         help="update yt-dlp first (try this when YouTube starts rejecting requests)")
     args = parser.parse_args()
@@ -516,6 +546,8 @@ def main():
     if args.max_videos < 1:
         fail("--max-videos must be at least 1.")
 
+    global COOKIES_FROM
+    COOKIES_FROM = args.cookies_from_browser
     ensure_env(upgrade=args.upgrade)
 
     parsed = urlparse(args.url)

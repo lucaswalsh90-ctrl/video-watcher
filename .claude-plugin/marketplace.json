@@ -8,7 +8,7 @@
     {
       "name": "video-watcher",
       "source": "./",
-      "description": "Watches YouTube videos for you: pulls the transcript and key frames, then summarizes or answers questions about the video."
+      "description": "Watches videos for you (YouTube, plus Facebook, Reddit and more): pulls the transcript and key frames, then summarizes or answers questions about the video."
     }
   ]
 }
