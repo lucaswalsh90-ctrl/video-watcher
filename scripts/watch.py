@@ -4,6 +4,9 @@
 Usage:
     watch.py URL [--frames N] [--no-frames] [--lang en] [--transcribe]
                  [--no-whisper] [--whisper-model base] [--out DIR] [--refresh] [--upgrade]
+                 [--playlist] [--items 1-5,8] [--max-videos 10]
+
+A /playlist?list=... URL is processed video by video (capped, transcript only by default).
 
 Prints one JSON manifest to stdout. Progress and warnings go to stderr.
 On first run it creates a private virtualenv at ~/.claude-video/venv and
@@ -22,6 +25,7 @@ import sys
 import time
 from datetime import date
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 HOME = Path.home() / ".claude-video"
 VENV = HOME / "venv"
@@ -105,6 +109,19 @@ def add_note_info(manifest):
     existing = sorted(raw.glob("*-%s.md" % manifest["id"]))
     path = existing[0] if existing else raw / ("%s-%s-%s.md" % (date.today().isoformat(), slug, manifest["id"]))
     manifest.update(note_path=str(path), note_exists=bool(existing))
+
+
+def add_playlist_note_info(result):
+    """Where the playlist's overview note belongs (same vault rules as add_note_info)."""
+    vault = Path(os.environ.get("CLAUDE_VIDEO_VAULT", "~/Documents/Research Vault")).expanduser()
+    raw = vault / "raw"
+    if not raw.is_dir() or not result.get("id"):
+        result.update(note_path=None, note_exists=False)
+        return
+    slug = re.sub(r"[^a-z0-9]+", "-", (result.get("title") or "playlist").lower()).strip("-")[:60].strip("-")
+    existing = sorted(raw.glob("*-playlist-%s.md" % result["id"]))
+    path = existing[0] if existing else raw / ("%s-%s-playlist-%s.md" % (date.today().isoformat(), slug, result["id"]))
+    result.update(note_path=str(path), note_exists=bool(existing))
 
 
 TS_RE = re.compile(r"^(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})\s+-->")
@@ -282,45 +299,30 @@ def extract_frames(url, outdir, duration, chapters, n):
     return frames
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("url")
-    parser.add_argument("--frames", type=int, default=12, help="max key frames to extract (default 12)")
-    parser.add_argument("--no-frames", action="store_true", help="transcript and metadata only (fast)")
-    parser.add_argument("--lang", help="caption language (default en; speech-to-text auto-detects if unset)")
-    parser.add_argument("--transcribe", action="store_true",
-                        help="skip captions and always transcribe the audio locally")
-    parser.add_argument("--no-whisper", action="store_true",
-                        help="never fall back to speech-to-text when captions are missing")
-    parser.add_argument("--whisper-model", default="base",
-                        help="Whisper size: tiny, base, small, medium (default base; bigger is slower but more accurate)")
-    parser.add_argument("--out", help="output dir (default ~/.claude-video/cache/<video id>)")
-    parser.add_argument("--refresh", action="store_true", help="ignore the cache and fetch again")
-    parser.add_argument("--upgrade", action="store_true",
-                        help="update yt-dlp first (try this when YouTube starts rejecting requests)")
-    args = parser.parse_args()
+def process_video(url, args, n_frames, out=None, desc_chars=2000):
+    """Fetch metadata, transcript and (optionally) frames for one video. Returns a manifest dict.
 
-    if not re.match(r"^https?://", args.url):
-        fail("Expected a full http(s) video URL, got: " + args.url)
-
-    ensure_env(upgrade=args.upgrade)
+    Never exits the process: failures come back as {"ok": False, "error": ...} so a playlist can carry on.
+    """
     import yt_dlp
 
     try:
         with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True,
-                               "extract_flat": "in_playlist"}) as ydl:
-            info = ydl.extract_info(args.url, download=False)
+                               "noplaylist": True}) as ydl:
+            info = ydl.extract_info(url, download=False)
     except Exception as exc:
-        fail("Could not read the video (private, age-restricted, region-locked, a bad link, or YouTube "
-             "changed something and yt-dlp is out of date; retry once with --upgrade): %s" % exc)
+        return {"ok": False, "url": url,
+                "error": "Could not read the video (private, age-restricted, region-locked, a bad link, or "
+                         "YouTube changed something and yt-dlp is out of date; retry once with --upgrade): %s" % exc}
 
     if info.get("_type") == "playlist":
-        fail("That link is a playlist. Pass a single video URL.")
-    if info.get("is_live"):
-        fail("That video is a live stream; wait until it ends.")
+        return {"ok": False, "url": url, "error": "That link is a playlist. Use --playlist to process it."}
+    if info.get("live_status") in ("is_live", "is_upcoming") or info.get("is_live"):
+        return {"ok": False, "url": url, "id": info.get("id"), "title": info.get("title"),
+                "error": "That video is a live stream or not yet aired; wait until it is a finished video."}
 
     vid = info["id"]
-    outdir = Path(args.out).expanduser() if args.out else CACHE / vid
+    outdir = Path(out).expanduser() if out else CACHE / vid
     outdir.mkdir(parents=True, exist_ok=True)
     duration = info.get("duration") or 0
     chapters = info.get("chapters") or []
@@ -328,16 +330,16 @@ def main():
     manifest_path = outdir / "manifest.json"
     if manifest_path.exists() and not args.refresh:
         cached = json.loads(manifest_path.read_text())
-        if args.no_frames or cached.get("frames"):
+        if not n_frames or cached.get("frames"):
             cached["from_cache"] = True
+            cached["description"] = (cached.get("description") or "")[:desc_chars]
             add_note_info(cached)
-            print(json.dumps(cached, indent=2))
-            return
+            return cached
 
     manifest = {
         "ok": True,
         "id": vid,
-        "url": info.get("webpage_url") or args.url,
+        "url": info.get("webpage_url") or url,
         "title": info.get("title"),
         "channel": info.get("channel") or info.get("uploader"),
         "upload_date": info.get("upload_date"),
@@ -353,7 +355,7 @@ def main():
     cues, source = None, None
     if not args.transcribe:
         log("Fetching captions...")
-        vtt, kind = fetch_captions(args.url, outdir, args.lang or "en")
+        vtt, kind = fetch_captions(url, outdir, args.lang or "en")
         if vtt:
             cues, source = parse_vtt(vtt.read_text(encoding="utf-8", errors="replace")), kind + " captions"
             vtt.unlink()
@@ -361,7 +363,7 @@ def main():
         log("No captions available; falling back to local speech-to-text." if not args.transcribe
             else "Transcribing locally as requested.")
         try:
-            cues, detected = transcribe(args.url, outdir, args.whisper_model, args.lang)
+            cues, detected = transcribe(url, outdir, args.whisper_model, args.lang)
             source = "speech-to-text (whisper %s, language %s)" % (args.whisper_model, detected)
             manifest["warnings"].append(
                 "Transcript was machine-generated from the audio (no captions existed). Names and jargon may be "
@@ -381,16 +383,148 @@ def main():
             "and tell the user the transcript was unavailable.")
 
     manifest["frames"] = []
-    if not args.no_frames and duration:
+    if n_frames and duration:
         log("Downloading a low-res copy and grabbing key frames...")
         try:
-            manifest["frames"] = extract_frames(args.url, outdir, duration, chapters, max(1, args.frames))
+            manifest["frames"] = extract_frames(url, outdir, duration, chapters, n_frames)
         except Exception as exc:
             manifest["warnings"].append("Frame extraction failed: %s. Transcript is still available." % exc)
 
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    manifest["description"] = manifest["description"][:desc_chars]
     add_note_info(manifest)  # after the cache write: the note location is looked up fresh on every run
+    return manifest
+
+
+def parse_items(spec, total):
+    """Turn '1-5,8,10-' into a sorted list of 1-based positions inside 1..total."""
+    picked = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"^(\d*)-(\d*)$", part)
+        if m and (m.group(1) or m.group(2)):
+            lo = int(m.group(1) or 1)
+            hi = min(int(m.group(2) or total), total)
+            picked.update(range(lo, hi + 1))
+        elif part.isdigit():
+            picked.add(int(part))
+        else:
+            raise ValueError("Bad --items value %r (use something like 1-5,8,10-)" % part)
+    return sorted(i for i in picked if 1 <= i <= total)
+
+
+def process_playlist(url, args):
+    """List a playlist cheaply, then process a capped selection of its videos."""
+    import yt_dlp
+
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True,
+                               "extract_flat": "in_playlist"}) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        fail("Could not read the playlist (private, deleted, or YouTube changed something; "
+             "retry once with --upgrade): %s" % exc)
+
+    entries = info.get("entries") or []
+    total = len(entries)
+    if not total:
+        fail("That playlist has no videos YouTube will show.")
+    try:
+        positions = parse_items(args.items, total) if args.items else list(range(1, total + 1))
+    except ValueError as exc:
+        fail(str(exc))
+    if not positions:
+        fail("No playlist positions matched --items %r; the playlist has %d videos." % (args.items, total))
+    selected, left_over = positions[:args.max_videos], positions[args.max_videos:]
+    n_frames = 0 if args.no_frames or args.frames is None else args.frames  # playlists default to no frames
+
+    videos = []
+    for n, pos in enumerate(selected, start=1):
+        entry = entries[pos - 1] or {}
+        title = entry.get("title")
+        if not entry.get("id") or title in ("[Private video]", "[Deleted video]"):
+            videos.append({"ok": False, "position": pos, "title": title,
+                           "error": "Unavailable (private or deleted)."})
+            continue
+        log("[%d/%d] #%d %s" % (n, len(selected), pos, title))
+        manifest = process_video("https://www.youtube.com/watch?v=" + entry["id"], args, n_frames, desc_chars=500)
+        manifest["position"] = pos
+        videos.append(manifest)
+        time.sleep(1)  # be gentle with YouTube
+
+    done = [v for v in videos if v.get("ok")]
+    result = {
+        "ok": True,
+        "playlist": True,
+        "id": info.get("id"),
+        "title": info.get("title"),
+        "channel": info.get("channel") or info.get("uploader"),
+        "url": info.get("webpage_url") or url,
+        "video_count": total,
+        "processed": len(done),
+        "failed": [{"position": v["position"], "title": v.get("title"), "error": v.get("error")}
+                   for v in videos if not v.get("ok")],
+        "not_processed_count": len(left_over),
+        "not_processed_positions": left_over[:200],
+        "processed_duration": fmt_time(sum(v.get("duration_seconds") or 0 for v in done)),
+        "outline": [{"position": i, "title": (e or {}).get("title"),
+                     "duration": fmt_time((e or {}).get("duration") or 0)}
+                    for i, e in enumerate(entries[:100], start=1)],
+        "videos": videos,
+    }
+    add_playlist_note_info(result)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("url")
+    parser.add_argument("--frames", type=int, default=None,
+                        help="max key frames per video (default 12; playlists default to none)")
+    parser.add_argument("--no-frames", action="store_true", help="transcript and metadata only (fast)")
+    parser.add_argument("--lang", help="caption language (default en; speech-to-text auto-detects if unset)")
+    parser.add_argument("--transcribe", action="store_true",
+                        help="skip captions and always transcribe the audio locally")
+    parser.add_argument("--no-whisper", action="store_true",
+                        help="never fall back to speech-to-text when captions are missing")
+    parser.add_argument("--whisper-model", default="base",
+                        help="Whisper size: tiny, base, small, medium (default base; bigger is slower but more accurate)")
+    parser.add_argument("--playlist", action="store_true",
+                        help="treat a watch?v=...&list=... link as the whole playlist (plain /playlist links are automatic)")
+    parser.add_argument("--items", help="playlist positions to process, e.g. 1-5,8,10- (default: from the start)")
+    parser.add_argument("--max-videos", type=int, default=10,
+                        help="most videos to process per playlist call (default 10)")
+    parser.add_argument("--out", help="output dir for a single video (default ~/.claude-video/cache/<video id>)")
+    parser.add_argument("--refresh", action="store_true", help="ignore the cache and fetch again")
+    parser.add_argument("--upgrade", action="store_true",
+                        help="update yt-dlp first (try this when YouTube starts rejecting requests)")
+    args = parser.parse_args()
+
+    if not re.match(r"^https?://", args.url):
+        fail("Expected a full http(s) video URL, got: " + args.url)
+    if args.max_videos < 1:
+        fail("--max-videos must be at least 1.")
+
+    ensure_env(upgrade=args.upgrade)
+
+    parsed = urlparse(args.url)
+    list_id = (parse_qs(parsed.query).get("list") or [None])[0]
+    if args.playlist or parsed.path.startswith("/playlist"):
+        if not list_id:
+            fail("No playlist id found in that link (expected ...?list=ID).")
+        if args.out:
+            log("Ignoring --out for playlists; files go to ~/.claude-video/cache/<video id>.")
+        result = process_playlist("https://www.youtube.com/playlist?list=" + list_id, args)
+        print(json.dumps(result, indent=2))
+        return
+
+    n_frames = 0 if args.no_frames else (12 if args.frames is None else max(1, args.frames))
+    manifest = process_video(args.url, args, n_frames, out=args.out)
     print(json.dumps(manifest, indent=2))
+    if not manifest.get("ok"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

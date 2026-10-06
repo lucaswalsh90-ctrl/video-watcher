@@ -38,6 +38,21 @@ claude --plugin-dir ~/claude-video
 
 You can also paste a YouTube link into a normal message and ask about it. The skill triggers on its own.
 
+## Playlists
+
+Paste a playlist link (`youtube.com/playlist?list=...`) and ask for a summary:
+
+```
+/claude-video:watch https://www.youtube.com/playlist?list=PLAYLIST_ID
+/claude-video:watch https://www.youtube.com/playlist?list=PLAYLIST_ID just videos 3 to 5
+```
+
+- The first 10 videos are processed, transcript only. Claude tells you how many are left, and you can ask for the next batch.
+- A single video link that carries `&list=` in the URL is still treated as one video. Say "the whole playlist" if you want all of it.
+- A private, deleted or age-restricted video is skipped and reported. It doesn't stop the rest.
+- Each video gets its own vault note, plus one playlist note that links them and pulls out themes across the videos.
+- For very large playlists (about 20 videos or 5 hours or more), Claude checks with you before starting.
+
 ## Vault notes
 
 Every video Claude watches leaves a markdown note in `~/Documents/Research Vault/raw/`, named like `2026-10-06-video-title-VIDEOID.md`. The note has the summary, key takeaways with timestamps that link to that moment in the video, anything notable on screen, and any questions you asked. Watching the same video again appends a follow-up section to its note instead of making a duplicate.
@@ -67,6 +82,9 @@ The skill calls `scripts/watch.py`. You can also run it by hand:
 | `--whisper-model X` | `tiny`, `base` (default), `small` or `medium`. Bigger is slower and more accurate. |
 | `--refresh` | Ignore the cache and fetch again. |
 | `--upgrade` | Update `yt-dlp`. Try this when YouTube starts returning errors. |
+| `--items 1-5,8,10-` | Playlists only: which positions to process. |
+| `--max-videos N` | Playlists only: most videos per call (default 10). |
+| `--playlist` | Treat a `watch?v=...&list=...` link as the whole playlist. |
 
 ## Limits
 
@@ -74,5 +92,5 @@ The skill calls `scripts/watch.py`. You can also run it by hand:
 - Audio beyond speech (music, tone) isn't analyzed.
 - A video with no captions is transcribed on your computer with Whisper. It's free and private, but it mishears names and jargon more often than real captions do.
 - Private, members-only, age-restricted and live videos can't be fetched.
-- Playlists aren't supported. Pass one video at a time.
+- Playlists are processed in batches (10 videos by default, transcript only), so a very long playlist takes several calls.
 - Very long videos work but produce long transcripts. Ask about a specific section for better answers.
