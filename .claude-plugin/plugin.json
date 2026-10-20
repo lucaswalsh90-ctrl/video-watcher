@@ -1,11 +1,11 @@
 {
   "name": "video-watcher",
-  "version": "0.5.1",
-  "description": "Watches videos for you (YouTube, plus Facebook, Reddit and more): pulls the transcript and key frames, then summarizes or answers questions about the video.",
+  "version": "0.7.0",
+  "description": "Watches videos for you (YouTube, Facebook, Reddit and more, plus video files from your phone or camera, or a clip recorded from your webcam): pulls the transcript and key frames, then summarizes or answers questions about the video.",
   "author": {
     "name": "Lucas Walsh",
     "email": "291989042+lucaswalsh90-ctrl@users.noreply.github.com"
   },
   "license": "MIT",
-  "keywords": ["youtube", "video", "transcript", "summarize", "frames"]
+  "keywords": ["youtube", "video", "transcript", "summarize", "frames", "local-file", "camera"]
 }

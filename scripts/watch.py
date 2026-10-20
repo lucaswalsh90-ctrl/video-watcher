@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """video-watcher: fetch a video's metadata, transcript and key frames (YouTube, plus Facebook, Reddit,
-Instagram, TikTok, X and other sites yt-dlp supports).
+Instagram, TikTok, X and other sites yt-dlp supports), or read a video file from this computer.
 
 Usage:
-    watch.py URL [--frames N] [--no-frames] [--lang en] [--transcribe]
+    watch.py URL_OR_FILE | --record SECONDS [--camera NAME] [--mic NAME] [--no-audio]
+                 [--frames N] [--no-frames] [--lang en] [--transcribe]
                  [--no-whisper] [--whisper-model base] [--out DIR] [--refresh] [--upgrade]
                  [--playlist] [--items 1-5,8] [--max-videos 10]
                  [--cookies-from-browser chrome]
 
 A /playlist?list=... URL is processed video by video (capped, transcript only by default).
+A file path (a phone or camera recording, a screen capture, a voice memo) is read in place: nothing is
+downloaded, the audio is transcribed locally, and frames are taken where the picture changes.
 
 Prints one JSON manifest to stdout. Progress and warnings go to stderr.
 On first run it creates a private virtualenv at ~/.video-watcher/venv and
@@ -17,6 +20,7 @@ captions are transcribed locally with faster-whisper, installed on first use.
 Nothing is installed system-wide.
 """
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -27,11 +31,12 @@ import sys
 import time
 from datetime import date
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 HOME = Path.home() / ".video-watcher"
 VENV = HOME / "venv"
 CACHE = HOME / "cache"
+RECORDINGS = HOME / "recordings"
 PACKAGES = ["yt-dlp", "imageio-ffmpeg"]
 
 
@@ -233,11 +238,31 @@ def ensure_whisper():
                         "faster-whisper"], check=True)
 
 
-def transcribe(url, outdir, model_name, lang):
-    """Local speech-to-text. Returns (cues, detected_language). Runs on CPU, no account or key needed."""
+def run_whisper(audio, model_name, lang):
+    """Local speech-to-text on an audio or video file. Returns (cues, detected_language, seconds).
+
+    Runs on CPU, no account or key needed.
+    """
     ensure_whisper()
     from faster_whisper import WhisperModel
 
+    log("Transcribing with Whisper '%s' (the first run also downloads the model)..." % model_name)
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    segments, info = model.transcribe(str(audio), language=lang, vad_filter=True, beam_size=1)
+    cues = []
+    next_report = 300
+    for seg in segments:
+        text = seg.text.strip()
+        if text:
+            cues.append((seg.start, text))
+        if seg.end >= next_report:
+            log("  transcribed up to %s" % fmt_time(seg.end))
+            next_report += 300
+    return cues, info.language, getattr(info, "duration", 0) or 0
+
+
+def transcribe(url, outdir, model_name, lang):
+    """Download a link's audio, then transcribe it. Returns (cues, detected_language, seconds)."""
     audio_opts = {
         "format": "bestaudio[ext=m4a]/bestaudio/worst",
         "outtmpl": str(outdir / "audio.%(ext)s"),
@@ -256,20 +281,9 @@ def transcribe(url, outdir, model_name, lang):
         audio.unlink()
         return [], None, secs
 
-    log("Transcribing with Whisper '%s' (the first run also downloads the model)..." % model_name)
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
-    segments, info = model.transcribe(str(audio), language=lang, vad_filter=True, beam_size=1)
-    cues = []
-    next_report = 300
-    for seg in segments:
-        text = seg.text.strip()
-        if text:
-            cues.append((seg.start, text))
-        if seg.end >= next_report:
-            log("  transcribed up to %s" % fmt_time(seg.end))
-            next_report += 300
+    result = run_whisper(audio, model_name, lang)
     audio.unlink()
-    return cues, info.language, getattr(info, "duration", 0) or 0
+    return result
 
 
 def media_banner(path):
@@ -299,6 +313,50 @@ def pick_frame_times(duration, chapters, n):
     return [t for t in times if t < duration]
 
 
+def scene_times(ffmpeg, video, threshold=0.25):
+    """Seconds at which the picture changes a lot (a cut, a new slide, a turn of the camera).
+
+    Looks at a small 4-frames-a-second copy so even a long 4K phone recording is quick to scan.
+    """
+    vf = "fps=4,scale=320:-2,select='gt(scene,%s)',showinfo" % threshold
+    cmd = [ffmpeg, "-hide_banner", "-nostats", "-i", str(video), "-an", "-vf", vf, "-f", "null", "-"]
+    out = subprocess.run(cmd, capture_output=True, text=True).stderr
+    return [float(t) for t in re.findall(r"pts_time:([\d.]+)", out)]
+
+
+def pick_scene_aware_times(duration, scenes, n):
+    """Frames just after each scene change (thinned evenly if there are too many), then even spacing fills the gaps."""
+    cuts = [min(t + 0.15, max(duration - 0.1, 0)) for t in scenes if t < duration]
+    if len(cuts) > n:
+        step = len(cuts) / float(n)
+        cuts = [cuts[int(i * step)] for i in range(n)]
+    chosen = list(cuts)
+    min_gap = duration / (2.0 * n)
+    for i in range(n):
+        if len(chosen) >= n:
+            break
+        t = duration * (i + 0.5) / n
+        if all(abs(t - c) >= min_gap for c in chosen):
+            chosen.append(t)
+    return sorted(chosen)
+
+
+# Longest side capped at 768 px, never scaled up. Works for landscape video and for portrait phone video.
+FRAME_SCALE = "scale='if(gt(iw,ih),min(768,iw),-2)':'if(gt(iw,ih),-2,min(768,ih))'"
+
+
+def grab_frames(ffmpeg, video, times, outdir):
+    """Save one JPEG per timestamp. Returns [{"time", "seconds", "path"}]. ffmpeg turns phone video upright itself."""
+    frames = []
+    for i, t in enumerate(times, start=1):
+        dest = outdir / ("frame_%02d_%s.jpg" % (i, fmt_time(t).replace(":", "m") + "s"))
+        cmd = [ffmpeg, "-y", "-loglevel", "error", "-ss", "%.2f" % t, "-i", str(video),
+               "-frames:v", "1", "-vf", FRAME_SCALE, "-q:v", "4", str(dest)]
+        if subprocess.run(cmd).returncode == 0 and dest.exists():
+            frames.append({"time": fmt_time(t), "seconds": round(t, 1), "path": str(dest)})
+    return frames
+
+
 def extract_frames(url, outdir, duration, chapters, n):
     import imageio_ffmpeg
     import yt_dlp
@@ -321,15 +379,46 @@ def extract_frames(url, outdir, duration, chapters, n):
     if not duration:  # some sites (Instagram) do not report a length
         duration = probe_duration(video)
 
-    frames = []
-    for i, t in enumerate(pick_frame_times(duration, chapters, n), start=1):
-        dest = outdir / ("frame_%02d_%s.jpg" % (i, fmt_time(t).replace(":", "m") + "s"))
-        cmd = [ffmpeg, "-y", "-loglevel", "error", "-ss", "%.2f" % t, "-i", str(video),
-               "-frames:v", "1", "-vf", "scale=768:-2", "-q:v", "4", str(dest)]
-        if subprocess.run(cmd).returncode == 0 and dest.exists():
-            frames.append({"time": fmt_time(t), "seconds": round(t, 1), "path": str(dest)})
+    frames = grab_frames(ffmpeg, video, pick_frame_times(duration, chapters, n), outdir)
     video.unlink()  # keep the cache small; frames are what matter
     return frames, duration
+
+
+def read_cache(outdir, refresh, n_frames, desc_chars, platform):
+    """A video's finished manifest from an earlier run, with paths re-pointed at the cache. None on a miss."""
+    manifest_path = outdir / "manifest.json"
+    if not manifest_path.exists() or refresh:
+        return None
+    cached = json.loads(manifest_path.read_text())
+    if n_frames and not cached.get("frames"):
+        return None
+    cached["from_cache"] = True
+    if not cached.get("platform"):  # cached before this field existed
+        cached["platform"] = platform
+    # Stored paths are absolute; re-point them at where the cache lives now (it may have moved).
+    cached["dir"] = str(outdir)
+    if cached.get("transcript_path"):
+        cached["transcript_path"] = str(outdir / Path(cached["transcript_path"]).name)
+    for frame in cached.get("frames") or []:
+        frame["path"] = str(outdir / Path(frame["path"]).name)
+    cached["description"] = (cached.get("description") or "")[:desc_chars]
+    add_note_info(cached)
+    return cached
+
+
+def attach_transcript(manifest, outdir, cues, source):
+    """Write the timestamped transcript next to the manifest and record where it is, or record that there is none."""
+    if cues:
+        transcript = build_transcript(cues)
+        tpath = outdir / "transcript.txt"
+        tpath.write_text(transcript, encoding="utf-8")
+        manifest.update(transcript_path=str(tpath), transcript_source=source,
+                        transcript_words=len(transcript.split()))
+    else:
+        manifest.update(transcript_path=None, transcript_source=None)
+        manifest["warnings"].append(
+            "No transcript available. Rely on the frames, title and description, "
+            "and tell the user the transcript was unavailable.")
 
 
 def process_video(url, args, n_frames, out=None, desc_chars=2000):
@@ -367,22 +456,9 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
     duration = info.get("duration") or 0
     chapters = info.get("chapters") or []
 
-    manifest_path = outdir / "manifest.json"
-    if manifest_path.exists() and not args.refresh:
-        cached = json.loads(manifest_path.read_text())
-        if not n_frames or cached.get("frames"):
-            cached["from_cache"] = True
-            if not cached.get("platform"):  # cached before this field existed
-                cached["platform"] = (info.get("extractor_key") or "unknown").lower()
-            # Stored paths are absolute; re-point them at where the cache lives now (it may have moved).
-            cached["dir"] = str(outdir)
-            if cached.get("transcript_path"):
-                cached["transcript_path"] = str(outdir / Path(cached["transcript_path"]).name)
-            for frame in cached.get("frames") or []:
-                frame["path"] = str(outdir / Path(frame["path"]).name)
-            cached["description"] = (cached.get("description") or "")[:desc_chars]
-            add_note_info(cached)
-            return cached
+    cached = read_cache(outdir, args.refresh, n_frames, desc_chars, (info.get("extractor_key") or "unknown").lower())
+    if cached:
+        return cached
 
     manifest = {
         "ok": True,
@@ -430,17 +506,7 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
                 manifest["warnings"].append("No speech was found: the clip is silent, music-only or has no audio track.")
         except Exception as exc:
             manifest["warnings"].append("Speech-to-text failed: %s" % exc)
-    if cues:
-        transcript = build_transcript(cues)
-        tpath = outdir / "transcript.txt"
-        tpath.write_text(transcript, encoding="utf-8")
-        manifest.update(transcript_path=str(tpath), transcript_source=source,
-                        transcript_words=len(transcript.split()))
-    else:
-        manifest.update(transcript_path=None, transcript_source=None)
-        manifest["warnings"].append(
-            "No transcript available. Rely on the frames, title and description, "
-            "and tell the user the transcript was unavailable.")
+    attach_transcript(manifest, outdir, cues, source)
 
     manifest["frames"] = []
     if n_frames and has_video:
@@ -452,9 +518,212 @@ def process_video(url, args, n_frames, out=None, desc_chars=2000):
         except Exception as exc:
             manifest["warnings"].append("Frame extraction failed: %s. Transcript is still available." % exc)
 
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     manifest["description"] = manifest["description"][:desc_chars]
     add_note_info(manifest)  # after the cache write: the note location is looked up fresh on every run
+    return manifest
+
+
+def resolve_local(source):
+    """The Path of a video file on this computer if `source` names one (plain path, ~/..., file:// or a
+    drag-and-dropped path with backslash-escaped spaces), else None."""
+    text = source.strip().strip("'\"")
+    if text.startswith("file://"):
+        text = unquote(urlparse(text).path)
+    for candidate in (text, text.replace("\\ ", " ")):
+        path = Path(candidate).expanduser()
+        if path.is_file():
+            return path.resolve()
+    return None
+
+
+def list_av_devices(ffmpeg):
+    """The cameras and microphones ffmpeg can see on this Mac, as ({index: name}, {index: name}).
+
+    Only lists names. It does not switch the camera on.
+    """
+    err = subprocess.run([ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                         capture_output=True, text=True).stderr
+    video, audio, current = {}, {}, None
+    for line in err.splitlines():
+        if "AVFoundation video devices" in line:
+            current = video
+        elif "AVFoundation audio devices" in line:
+            current = audio
+        elif current is not None:
+            m = re.search(r"\[(\d+)\]\s+(.+)$", line)
+            if m:
+                current[int(m.group(1))] = m.group(2).strip()
+    return video, audio
+
+
+def pick_device(devices, wanted, prefer, avoid):
+    """An index from `devices`: the one the user named (by number or part of its name), else the first
+    that looks right, skipping virtual devices such as screen capture or Zoom's audio."""
+    if wanted is not None:
+        if wanted.isdigit() and int(wanted) in devices:
+            return int(wanted)
+        for index, name in sorted(devices.items()):
+            if wanted.lower() in name.lower():
+                return index
+        return None
+    usable = [(i, n.lower()) for i, n in sorted(devices.items()) if not any(a in n.lower() for a in avoid)]
+    for index, low in usable:
+        if any(p in low for p in prefer):
+            return index
+    return usable[0][0] if usable else None
+
+
+def play_sound(name):
+    """A short macOS system sound, played without waiting for it. Quietly does nothing elsewhere."""
+    path = "/System/Library/Sounds/%s.aiff" % name
+    if os.path.exists(path):
+        try:
+            return subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+    return None
+
+
+def record_webcam(seconds, camera=None, mic=None, no_audio=False):
+    """Record `seconds` from the Mac's camera and microphone. Returns (path, None) or (None, problem).
+
+    The camera's first second is dark while it adjusts exposure, so it is recorded and thrown away. The
+    start sound plays just after that second, so nothing the user says after the sound is lost. The clip
+    is kept in ~/.video-watcher/recordings/ and never leaves this computer.
+    """
+    import imageio_ffmpeg
+
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    videos, audios = list_av_devices(ffmpeg)
+    cam = pick_device(videos, camera, ("camera",), ("capture screen",))
+    if cam is None:
+        return None, ("No camera found%s. Cameras ffmpeg can see: %s." % (
+            " matching %r" % camera if camera else "", ", ".join(videos.values()) or "none"))
+    mic_index = None
+    if not no_audio:
+        mic_index = pick_device(audios, mic, ("microphone",), ("zoom", "teams", "blackhole", "aggregate", "multi-output"))
+        if mic_index is None and mic:
+            return None, "No microphone matching %r. Microphones ffmpeg can see: %s." % (mic, ", ".join(audios.values()) or "none")
+    device = "%d:%s" % (cam, mic_index if mic_index is not None else "none")
+
+    RECORDINGS.mkdir(parents=True, exist_ok=True)
+    dest = RECORDINGS / ("recording-%s.mp4" % time.strftime("%Y%m%d-%H%M%S"))
+    log("Recording %ds from '%s'%s. The camera light is on." % (
+        seconds, videos[cam], " and '%s'" % audios[mic_index] if mic_index is not None else " (no sound)"))
+    last_error = ""
+    # Ask for 720p at 30 fps first; some cameras refuse those exact numbers, so retry with the camera's own defaults.
+    for settings in (["-framerate", "30", "-video_size", "1280x720"], []):
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "avfoundation"] + settings + [
+            "-i", device, "-ss", "1", "-t", str(seconds), "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", str(dest)]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.0)
+        if proc.poll() is None:
+            play_sound("Pop")  # start cue: speak or show the thing now
+        try:
+            # Normal runs end on their own. A camera stuck behind an unanswered macOS permission prompt never
+            # delivers a frame, so give up after a generous wait instead of hanging forever.
+            _, err = proc.communicate(timeout=seconds + 30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return None, ("The camera sent no video. macOS is probably waiting on a camera permission prompt, or the app "
+                          "running this command cannot ask for one. Claude's built-in Code session cannot. Run it from the "
+                          "Terminal panel or a Terminal window instead, and click Allow when macOS asks. Answer the prompt "
+                          "within %d seconds." % (seconds + 30))
+        if proc.returncode == 0 and dest.exists() and dest.stat().st_size > 1000:
+            play_sound("Glass")  # done
+            return dest, None
+        last_error = (err or "").strip().splitlines()[-1] if (err or "").strip() else "ffmpeg stopped without a message"
+        if dest.exists():
+            dest.unlink()
+    return None, ("Could not record from the camera (%s). The first time, macOS asks to allow camera and microphone "
+                  "access: click Allow. If you chose Don't Allow earlier, open System Settings > Privacy & Security "
+                  "> Camera (and Microphone), turn on the app that runs Claude Code (Claude, Terminal or iTerm), "
+                  "then try again. Also check that no other app is holding the camera." % last_error)
+
+
+def process_local(path, args, n_frames, out=None):
+    """Metadata, transcript and key frames for a video (or audio) file on this computer. Returns a manifest dict.
+
+    Reads the file in place: nothing is downloaded and the original is never changed. Like process_video,
+    it never exits the process; problems come back as {"ok": False, "error": ...}.
+    """
+    import imageio_ffmpeg
+
+    banner = media_banner(path)
+    has_video, has_audio = "Video:" in banner, "Audio:" in banner
+    duration = probe_duration(path)
+    if not (has_video or has_audio):
+        return {"ok": False, "url": str(path),
+                "error": "That file is not a video or audio file this tool can read (%s)." % path.name}
+    n_frames = n_frames if has_video else 0
+
+    stat = path.stat()
+    key = hashlib.sha1(("%s|%d|%d" % (path, stat.st_size, stat.st_mtime_ns)).encode()).hexdigest()[:12]
+    vid = "local-" + key  # changes if the file is edited or replaced, so the cache never goes stale
+    outdir = Path(out).expanduser() if out else CACHE / vid
+    outdir.mkdir(parents=True, exist_ok=True)
+    cached = read_cache(outdir, args.refresh, n_frames, 2000, "local")
+    if cached:
+        return cached
+
+    made = re.search(r"creation_time\s*:\s*(\d{4})-(\d\d)-(\d\d)", banner)
+    size = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", banner)
+    sideways = re.search(r"rotation of -?(?:90|270)", banner)  # phones store portrait video turned on its side
+    manifest = {
+        "ok": True,
+        "id": vid,
+        "platform": "local",
+        "url": str(path),
+        "title": path.stem,
+        "channel": None,
+        "upload_date": "".join(made.groups()) if made else None,
+        "duration_seconds": round(duration, 1),
+        "duration": fmt_time(duration),
+        "view_count": None,
+        "description": "",
+        "chapters": [],
+        "resolution": "%sx%s" % (size.groups()[::-1] if sideways else size.groups()) if size else None,
+        "kind": "video" if has_video else "audio",
+        "dir": str(outdir),
+        "warnings": [],
+    }
+    if not has_video:
+        manifest["warnings"].append("This file is audio only, so there are no frames. Only the transcript is available.")
+
+    cues, source = None, None
+    if has_audio and not args.no_whisper:
+        try:
+            cues, detected, _ = run_whisper(path, args.whisper_model, args.lang)
+            source = "speech-to-text (whisper %s, language %s)" % (args.whisper_model, detected)
+            if cues:
+                manifest["warnings"].append(
+                    "Transcript was machine-generated from the audio. Names and jargon may be misheard; "
+                    "flag doubtful terms.")
+            else:
+                manifest["warnings"].append("No speech was found: the clip is silent or music-only.")
+        except Exception as exc:
+            manifest["warnings"].append("Speech-to-text failed: %s" % exc)
+    elif has_video and not has_audio:
+        manifest["warnings"].append("The video has no audio track, so there is nothing spoken to transcribe.")
+    attach_transcript(manifest, outdir, cues, source)
+
+    manifest["frames"] = []
+    if n_frames and has_video:
+        log("Scanning for scene changes and grabbing key frames...")
+        try:
+            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            times = pick_scene_aware_times(duration, scene_times(ffmpeg, path), n_frames) if duration else []
+            manifest["frames"] = grab_frames(ffmpeg, path, times, outdir)
+            if not manifest["frames"]:
+                manifest["warnings"].append("No frames could be extracted from this file.")
+        except Exception as exc:
+            manifest["warnings"].append("Frame extraction failed: %s. Transcript is still available." % exc)
+
+    (outdir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    add_note_info(manifest)
     return manifest
 
 
@@ -542,7 +811,14 @@ def process_playlist(url, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("url")
+    parser.add_argument("source", nargs="?", metavar="URL_OR_FILE",
+                        help="a video link, or the path of a video file on this computer (leave out with --record)")
+    parser.add_argument("--record", type=int, metavar="SECONDS",
+                        help="record this many seconds from the Mac's camera and microphone, then watch the clip "
+                             "(1 to 600; macOS asks for camera and microphone permission the first time)")
+    parser.add_argument("--camera", help="with --record: which camera, by number or part of its name (default: the built-in one)")
+    parser.add_argument("--mic", help="with --record: which microphone, by number or part of its name (default: the built-in one)")
+    parser.add_argument("--no-audio", action="store_true", help="with --record: do not use the microphone")
     parser.add_argument("--frames", type=int, default=None,
                         help="max key frames per video (default 12; playlists default to none)")
     parser.add_argument("--no-frames", action="store_true", help="transcript and metadata only (fast)")
@@ -567,8 +843,15 @@ def main():
                         help="update yt-dlp first (try this when YouTube starts rejecting requests)")
     args = parser.parse_args()
 
-    if not re.match(r"^https?://", args.url):
-        fail("Expected a full http(s) video URL, got: " + args.url)
+    local = resolve_local(args.source) if args.source else None
+    if args.record is not None:
+        if args.source:
+            fail("Give either a video or --record, not both.")
+        if not 1 <= args.record <= 600:
+            fail("--record takes a length in seconds from 1 to 600.")
+    elif not local and not (args.source and re.match(r"^https?://", args.source)):
+        fail("Expected a full http(s) video URL, the path of a video file on this computer, or --record SECONDS. "
+             "Got: %s" % (args.source or "nothing"))
     if args.max_videos < 1:
         fail("--max-videos must be at least 1.")
 
@@ -576,7 +859,22 @@ def main():
     COOKIES_FROM = args.cookies_from_browser
     ensure_env(upgrade=args.upgrade)
 
-    parsed = urlparse(args.url)
+    if args.record is not None:
+        local, problem = record_webcam(args.record, args.camera, args.mic, args.no_audio)
+        if problem:
+            fail(problem)
+
+    if local:
+        n_frames = 0 if args.no_frames else (12 if args.frames is None else max(1, args.frames))
+        manifest = process_local(local, args, n_frames, out=args.out)
+        if args.record is not None:
+            manifest["recorded_from_webcam"] = True
+        print(json.dumps(manifest, indent=2))
+        if not manifest.get("ok"):
+            sys.exit(1)
+        return
+
+    parsed = urlparse(args.source)
     list_id = (parse_qs(parsed.query).get("list") or [None])[0]
     if args.playlist or parsed.path.startswith("/playlist"):
         if not list_id:
@@ -588,7 +886,7 @@ def main():
         return
 
     n_frames = 0 if args.no_frames else (12 if args.frames is None else max(1, args.frames))
-    manifest = process_video(args.url, args, n_frames, out=args.out)
+    manifest = process_video(args.source, args, n_frames, out=args.out)
     print(json.dumps(manifest, indent=2))
     if not manifest.get("ok"):
         sys.exit(1)

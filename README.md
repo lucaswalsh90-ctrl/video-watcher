@@ -1,6 +1,6 @@
 # video-watcher
 
-A Claude Code plugin that watches videos for you. Paste a link from YouTube or another supported site, ask a question or ask for a summary, and Claude reads the video's transcript and looks at key frames before it answers.
+A Claude Code plugin that watches videos for you. Paste a link from YouTube or another supported site, or point it at a video you filmed yourself, ask a question or ask for a summary, and Claude reads the video's transcript and looks at key frames before it answers.
 
 ## What "watching" means here
 
@@ -17,7 +17,7 @@ Answers cite `[m:ss]` timestamps so you can jump to the moment.
 Permanent install from this folder:
 
 ```bash
-claude plugin marketplace add ~/video-watcher
+claude plugin marketplace add ~/Projects/Personal/Tools/video-watcher
 claude plugin install video-watcher@video-watcher-local
 ```
 
@@ -26,7 +26,7 @@ The installed copy is a snapshot. After editing files here, run `claude plugin u
 To test without installing, load it for one session:
 
 ```bash
-claude --plugin-dir ~/video-watcher
+claude --plugin-dir ~/Projects/Personal/Tools/video-watcher
 ```
 
 ## Use
@@ -37,6 +37,44 @@ claude --plugin-dir ~/video-watcher
 ```
 
 You can also paste a video link into a normal message and ask about it. The skill triggers on its own.
+
+## Your own recordings
+
+Film something on your phone or camera, get the file onto your Mac (AirDrop, Photos export, Drive, or a cable), then give Claude the path:
+
+```
+/video-watcher:watch ~/Downloads/IMG_4021.mov what is the person doing wrong in this clip?
+/video-watcher:watch "~/Desktop/Screen Recording 2026-10-20.mov" summarize what I did
+```
+
+You can also drag the file into the chat and ask about it in plain words. The file is read in place. Nothing is uploaded and the original is never changed.
+
+How it works for a file:
+
+- **Sound:** the audio is transcribed on your Mac with Whisper, so spoken words are searchable and quotable with timestamps.
+- **Picture:** the plugin scans for the moments the picture changes (a cut, a new scene, the camera turning) and takes a frame just after each one. Even spacing fills in the gaps. The default is 12 frames. For a short clip, ask for more, such as `--frames 30`.
+- **Phone video:** portrait clips are turned upright, and iPhone `.mov` files (HEVC) work.
+- **Audio only:** a voice memo gets a transcript and no frames.
+- **Silent clips:** a recording with no sound track has no transcript, so the frames carry the answer.
+
+### Record from your webcam
+
+Ask Claude to record you, or run the script yourself:
+
+```
+python3 scripts/watch.py --record 15
+```
+
+The Mac's camera and microphone turn on for 15 seconds, then Claude watches the clip the same way as any other file.
+
+- **Sounds:** a "Pop" marks the start and a "Glass" marks the end. The first second is recorded and thrown away while the camera adjusts its exposure, so wait for the Pop before you speak.
+- **Length:** 1 to 600 seconds.
+- **Other devices:** `--camera NAME` and `--mic NAME` choose a device by number or part of its name, for example an external camera or an iPhone Continuity Camera. `--no-audio` skips the microphone.
+- **Permission:** the first time, macOS asks to allow the camera and microphone. Click Allow. If you said no before, switch it on in System Settings > Privacy & Security > Camera and Microphone for the app you run it from.
+- **Where it works:** it works from Terminal and from the Terminal panel in the Claude desktop app. It does not work from Claude's built-in Code session in the desktop app, because that program has no way to ask macOS for camera permission. There the command waits about 30 seconds and then reports that the camera sent no video. In the desktop app, Claude runs it through the Terminal panel instead.
+- **Where clips go:** `~/.video-watcher/recordings/`, on your Mac only. Delete them whenever you like.
+
+This is still sampled, not every frame. A 30-frames-per-second clip has 30 images each second, and no model reads all of those. Dense sampling plus scene-change detection is the practical way to cover a clip.
 
 ## Other platforms
 
@@ -81,13 +119,13 @@ To use a different vault, set `VIDEO_WATCHER_VAULT` to a folder that contains a 
 ## Requirements
 
 - macOS or Linux with Python 3.10 or newer on the path (3.9 gets an outdated `yt-dlp` that YouTube rejects).
-- Internet access.
+- Internet access for links and for first-time setup. A video file already on your Mac needs no internet once setup is done.
 
-No other install is needed. On first run the plugin creates a private environment in `~/.video-watcher/venv` and installs `yt-dlp` and `imageio-ffmpeg` (which bundles ffmpeg) there. The first video with no captions also installs `faster-whisper` and downloads a Whisper model (about 150 MB for `base`) into `~/.cache/huggingface`. Nothing is installed system-wide. Downloaded transcripts and frames are cached in `~/.video-watcher/cache/<video id>/`, and the video file itself is deleted after the frames are cut.
+No other install is needed. On first run the plugin creates a private environment in `~/.video-watcher/venv` and installs `yt-dlp` and `imageio-ffmpeg` (which bundles ffmpeg) there. The first video with no captions also installs `faster-whisper` and downloads a Whisper model (about 150 MB for `base`) into `~/.cache/huggingface`. Nothing is installed system-wide. Transcripts and frames are cached in `~/.video-watcher/cache/<video id>/`. A downloaded video file is deleted after the frames are cut. Your own recordings are never copied into the cache, only their frames and transcript.
 
 ## Script options
 
-The skill calls `scripts/watch.py`. You can also run it by hand:
+The skill calls `scripts/watch.py`. You can also run it by hand with a link or a file path as the first argument:
 
 | Flag | What it does |
 |------|--------------|
